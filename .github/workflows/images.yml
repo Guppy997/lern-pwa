@@ -1,0 +1,87 @@
+# Baut Backend und Frontend für den Pi (linux/arm64) und legt sie in die private
+# GitHub Container Registry. Bisher hat der Pi die Images selbst gebaut (Docker
+# Compose); in luna-sovereign-mesh v2.0 laufen die Apps im Cluster und ziehen die
+# Images von ghcr (Pull-Secret über SOPS im luna-sovereign-mesh-Repo).
+#
+# Tags: v<version aus package.json> und sha-<commit>. Ein Versions-Tag, den es schon
+# gibt, wird nicht überschrieben, damit jede Version genau ein Image bleibt. Für ein
+# neues Release also erst die Version in package.json hochzählen.
+#
+# Bei Pull Requests wird nur gebaut, nicht gepusht.
+name: Images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/images.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/images.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.part }} (linux/arm64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # nur dieser Job darf in die Registry schreiben
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [backend, frontend]
+    env:
+      IMAGE: ghcr.io/guppy997/lern-pwa-${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags bestimmen
+        id: tags
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          version="v$(node -p "require('./${PART}/package.json').version")"
+          tags="${IMAGE}:sha-${GITHUB_SHA::7}"
+          if docker buildx imagetools inspect "${IMAGE}:${version}" >/dev/null 2>&1; then
+            echo "::notice::${IMAGE}:${version} existiert schon, es wird nur sha-${GITHUB_SHA::7} gepusht"
+          else
+            tags="${tags},${IMAGE}:${version}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ${{ matrix.part }}
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.part }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.part }}
